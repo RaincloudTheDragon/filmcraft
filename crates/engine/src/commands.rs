@@ -1869,10 +1869,8 @@ fn build() -> Vec<CommandSpec> {
             let as_sequence = p.get("imageSequence").and_then(Value::as_bool).unwrap_or(false);
             let detect = !as_sequence && s.prefs.media.import_image_sequences && paths.len() == 1;
             for path in paths {
+                // Project files merge natively (or via Premiere import), even when asked for image sequences.
                 if crate::premiere::is_project(&path) {
-                    // The Premiere importer reads `bin` (and its own options) from these
-                    // parameters; a project is never a numbered still, so `imageSequence` and
-                    // image-sequence detection do not apply to it.
                     let mut options = p.clone();
                     options["path"] = json!(path);
                     match crate::premiere::import(s, &options) {
@@ -1881,6 +1879,16 @@ fn build() -> Vec<CommandSpec> {
                             reports.push(r);
                         }
                         Err(e) => errors.push(format!("{path}: {e}")),
+                    }
+                    continue;
+                }
+                if crate::project_import::is_project_file(&path) {
+                    match crate::project_import::import(s, &path, bin) {
+                        Ok(r) => {
+                            sequences.extend(r["sequences"].as_array().cloned().unwrap_or_default());
+                            reports.push(r);
+                        }
+                        Err(e) => errors.push(e.to_string()),
                     }
                     continue;
                 }
@@ -5575,8 +5583,7 @@ fn open_project(s: &mut Session, path: &str) -> Result<Value> {
         crate::masks::discard_jobs(s);
         return Ok(opened);
     }
-    let bytes = s.services.read_file_bounded(path, filmcraft_format::MAX_PROJECT_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let loaded = filmcraft_format::decode(&bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let loaded = crate::project_import::read(&*s.services, path)?;
     let (from, migrated) = (loaded.schema_version, loaded.migrated());
     crate::masks::discard_jobs(s);
     install_project(s, loaded.project, Some(path.to_string()), true);

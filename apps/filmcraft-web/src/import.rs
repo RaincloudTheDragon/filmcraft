@@ -144,19 +144,17 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     result
 }
 
-/// Open a `.fcproj` file picked or dropped by the user.
+/// Open a `.fcproj` / `.prproj` file picked or dropped by the user.
 pub async fn open_project_file(file: web_sys::File) -> Result<Value, String> {
     let buf = JsFuture::from(file.array_buffer()).await.map_err(|e| format!("{e:?}"))?;
     open_project_bytes(format!("/projects/{}", file.name()), js_sys::Uint8Array::new(&buf).to_vec()).await
 }
 
 /// Open a `.fcproj` / `.prproj` handed over as bytes (a host's `filmcraft:open`) at a virtual
-/// `/projects/` path, like a picked or dropped project: into the file table, then File ▸ Open
-/// (asking Save / Don't Save / Cancel first when the current project has unsaved changes, as on
-/// desktop).
+/// `/projects/` path, like a picked or dropped project: into the file table, then `file.open`.
 pub async fn open_project_bytes(path: String, bytes: Vec<u8>) -> Result<Value, String> {
     fs::put(&path, bytes);
-    on_ui(move |w, ctx| filmcraft_ui_egui::menus::invoke(&mut w.app, ctx, "file.open", json!({ "path": path }))).await
+    on_ui(move |w, _| w.app.session.execute("file.open", json!({ "path": path })).map_err(|e| e.to_string())).await
 }
 
 /// Import a file handed over by a host (`filmcraft:open`): registered like a dropped file (a
@@ -179,28 +177,14 @@ pub async fn import_blob(name: String, blob: web_sys::Blob) {
     }
 }
 
-/// How [`take_files`] treats `.fcproj` / `.prproj`: File ▸ Open and drops open them; File ▸ Import
-/// always imports into the active project (desktop `file.import` behaviour).
-#[derive(Clone, Copy)]
-pub enum TakeMode {
-    /// Open project files; import everything else.
-    OpenOrImport,
-    /// Import every file, including `.prproj` (never replace the open project).
-    ImportOnly,
+fn is_project_file(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fcproj") || ext.eq_ignore_ascii_case("prproj"))
 }
 
-fn is_project_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.ends_with(".fcproj") || name.ends_with(".prproj")
-}
-
-/// Handle files from a picker or a drop.
-pub fn take_files(files: Vec<web_sys::File>, mode: TakeMode) {
+/// Handle files from the Open Project picker or a drop.
+pub fn take_files(files: Vec<web_sys::File>) {
     wasm_bindgen_futures::spawn_local(async move {
-        let (projects, media) = match mode {
-            TakeMode::ImportOnly => (Vec::new(), files),
-            TakeMode::OpenOrImport => files.into_iter().partition(|f| is_project_name(&f.name())),
-        };
+        let (projects, media): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_project_file(&f.name()));
         for p in projects {
             if let Err(e) = open_project_file(p).await {
                 crate::post(move |w, _| w.app.status(e));
@@ -212,10 +196,30 @@ pub fn take_files(files: Vec<web_sys::File>, mode: TakeMode) {
     });
 }
 
-/// Files a picker returned: imported, or with a relink hint, the first one is registered under
-/// `/files/<name>` and the hint's command runs on it (#111).
-fn picked(files: Vec<web_sys::File>, relink: Option<RelinkHint>, mode: TakeMode) {
-    let Some(hint) = relink else { return take_files(files, mode) };
+#[derive(Clone)]
+enum PickAction {
+    Import { projects: bool },
+    OpenProject,
+    Relink(RelinkHint),
+}
+
+/// The picker keeps Import and Open Project distinct. For relinking, register the chosen
+/// file under `/files/<name>` before running the hint's command (#111).
+fn picked(files: Vec<web_sys::File>, action: PickAction) {
+    let hint = match action {
+        PickAction::OpenProject => return take_files(files),
+        PickAction::Import { projects } => {
+            wasm_bindgen_futures::spawn_local(async move {
+                let (allowed, rejected): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| projects || !is_project_file(&file.name()));
+                import_files(allowed).await;
+                if !rejected.is_empty() {
+                    crate::post(move |w, _| w.app.status(filmcraft_ui_egui::i18n::t("Use File > Import to import a FilmCraft project").to_string()));
+                }
+            });
+            return;
+        }
+        PickAction::Relink(hint) => hint,
+    };
     let Some(f) = files.into_iter().next() else { return };
     wasm_bindgen_futures::spawn_local(async move {
         let path = fs::register_blob(&f.name(), f.clone().into());
@@ -243,12 +247,7 @@ fn has_fsa_picker() -> bool {
 }
 
 /// Let the user pick files: `showOpenFilePicker` when available, else a file input.
-pub fn pick(exts: &[&str], multiple: bool, mode: TakeMode) {
-    pick_then(exts, multiple, None, mode);
-}
-
-/// [`pick`], handing the files to [`picked`]: a cancelled picker leaves nothing pending.
-fn pick_then(exts: &[&str], multiple: bool, relink: Option<RelinkHint>, mode: TakeMode) {
+fn pick(exts: &[&str], multiple: bool, action: PickAction) {
     let accept: Vec<String> = exts.iter().map(|e| format!(".{e}")).collect();
     if has_fsa_picker() {
         let opts = js_sys::Object::new();
@@ -268,7 +267,7 @@ fn pick_then(exts: &[&str], multiple: bool, relink: Option<RelinkHint>, mode: Ta
                     files.push(f);
                 }
             }
-            picked(files, relink, mode);
+            picked(files, action);
         });
         return;
     }
@@ -280,7 +279,7 @@ fn pick_then(exts: &[&str], multiple: bool, relink: Option<RelinkHint>, mode: Ta
     let inp = input.clone();
     let on_change = Closure::<dyn FnMut()>::new(move || {
         if let Some(list) = inp.files() {
-            picked((0..list.length()).filter_map(|i| list.get(i)).collect(), relink.clone(), mode);
+            picked((0..list.length()).filter_map(|i| list.get(i)).collect(), action.clone());
         }
     });
     input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
@@ -298,7 +297,7 @@ pub fn install_drop_handlers() -> Result<(), JsValue> {
         e.prevent_default();
         e.stop_propagation();
         if let Some(list) = e.data_transfer().and_then(|d| d.files()) {
-            take_files((0..list.length()).filter_map(|i| list.get(i)).collect(), TakeMode::OpenOrImport);
+            take_files((0..list.length()).filter_map(|i| list.get(i)).collect());
         }
     });
     w.add_event_listener_with_callback_and_bool("drop", drop.as_ref().unchecked_ref(), true)?;
@@ -311,11 +310,11 @@ pub fn install_hooks(app: &mut FilmcraftApp) {
     // Pickers are asynchronous: the dialog hook starts the picker and returns nothing; the files
     // are imported when the user has chosen them.
     app.hooks.pick_files = Some(Box::new(|exts: &[&str]| {
-        pick(exts, true, TakeMode::ImportOnly);
+        pick(exts, true, PickAction::Import { projects: exts.contains(&"fcproj") || exts.contains(&"prproj") });
         Vec::new()
     }));
     app.hooks.pick_open_project = Some(Box::new(|| {
-        pick(&["fcproj", "prproj"], false, TakeMode::OpenOrImport);
+        pick(&["fcproj", "prproj"], false, PickAction::OpenProject);
         None
     }));
     // Saving writes the file in memory and offers it as a download (`fs::WebServices`).
@@ -329,9 +328,8 @@ pub fn install_hooks(app: &mut FilmcraftApp) {
     // Link Media ▸ Locate…, Attach Proxies, Reconnect Full Resolution: the picker is async, so the
     // hint's command runs once the user has chosen (#111).
     app.hooks.pick_file_for_relink = Some(Box::new(|exts: &[&str], hint: Option<RelinkHint>| {
-        if hint.is_some() {
-            // Mode is unused when a relink hint is present.
-            pick_then(exts, false, hint, TakeMode::ImportOnly);
+        if let Some(hint) = hint {
+            pick(exts, false, PickAction::Relink(hint));
         }
         None
     }));

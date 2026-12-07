@@ -611,7 +611,8 @@ pub struct Session {
     /// The stamps being taken on a worker thread ([`Session::start_media_scan`]).
     pub media_scan: Option<media_watch::MediaScan>,
     /// When the open document is a Premiere `.prproj`, the expanded XML and id bindings for Save.
-    pub premiere_native: Option<premiere::NativeOpen>,
+    /// Shared with the autosave worker via `Arc` so each dirty sync does not copy the XML (#5236 P2).
+    pub premiere_native: Option<std::sync::Arc<premiere::NativeOpen>>,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -785,7 +786,7 @@ impl Session {
             return;
         }
         if dirty {
-            // Media pool for stored-path rewrite; Premiere sidecar so "also save current" can write `.prproj` natively.
+            // Media pool for relative paths; Premiere sidecar so "also save current" can write `.prproj` natively.
             p.send_dirty(self.project.clone(), self.media.clone(), self.revision, self.path.clone(), self.premiere_native.clone());
         } else {
             p.send_clean();

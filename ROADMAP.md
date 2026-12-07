@@ -108,7 +108,7 @@ Also shipped: Swedish (whole interface; native review welcome, ~100%), Ukrainian
 Ranked; detail and "done when" in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gaps.md).
 
 1. **No launch crashes, and finish CI on pull requests** (Windows 11 start-up reports; Linux runs `cargo xtask ci` on every pull request, Windows part of the tests, macOS none). 40–80 h.
-2. **Open Premiere's `.prproj`**, the beta blocker. 60–120 h.
+2. **Expand native Premiere `.prproj` open/save fidelity**, still a beta requirement. Bounded import and native Save now work, including bins and markers; full effect/font/transition fidelity, reverse/time-remapped clips and smart bins remain ([limits](docs/premiere-import.md)); remaining effort not re-estimated.
 3. **10-bit / 4:2:2 camera media without hardware** (H.264 High 10 / 4:2:2, HEVC 4:2:2; #626). 30–50 h.
 4. **Measure fidelity against Premiere** and add `cargo xtask parity`. 50–90 h.
 5. **Real-world media corpus and workflow acceptance tests.** 40–70 h.

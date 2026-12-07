@@ -231,10 +231,10 @@ Discounts for what still stops real work:
 
 - **Interaction fidelity ×0.90:** about 40 open UI issues; no transform handles in the Program
   monitor (#639); Effect Controls keyframe zoom / divider (#640–#645); docking (#493).
-- **Stability on real machines ×0.92:** current macOS on Apple silicon is solid, but launch
-  crashes on macOS 12, Intel UHD and Windows 11 (#468, #512, #380, #582, #687), and no CI runs the
-  tests on pull requests.
-- **File exchange with Premiere users ×0.88:** `.prproj` import remains partial (colleagues send
+- **Stability on real machines ×0.92:** current macOS on Apple silicon is solid, but Windows 11
+  start-up reports (#380, #582) and crash reports such as #687 are still open, and pull requests run no tests on macOS and
+  only part of the suite on Windows.
+- **File exchange with Premiere users ×0.88:** `.prproj` open/save remains partial (colleagues send
   projects, not XML); AAF / OMF never validated in Avid / Pro Tools; FCP7 XML / OTIO do work.
 
 74.8 × 0.90 × 0.92 × 0.88 = **54.5% ≈ ~55%.** It is not higher than the full number, unlike most
