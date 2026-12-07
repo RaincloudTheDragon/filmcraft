@@ -85,6 +85,10 @@ impl AutoSavePrefs {
 pub struct PlaybackPrefs {
     /// "Preroll: N seconds" (Play Around, trim-mode loop playback).
     pub preroll_seconds: f64,
+    /// Maximum wait for decoded frames before starting the playback clock.
+    pub start_wait_seconds: f64,
+    /// Lead-in for Lined Script mark and row cues in the Source monitor.
+    pub lined_script_preroll_seconds: f64,
     /// "Postroll: N seconds".
     pub postroll_seconds: f64,
     /// "Step forward/back many: N frames" (Shift+Right / Shift+Left).
@@ -103,10 +107,19 @@ pub struct PlaybackPrefs {
     pub hardware_decoding: String,
 }
 
+impl PlaybackPrefs {
+    /// Bound even manually constructed preferences before using the wait.
+    pub fn start_wait(&self) -> f64 {
+        if self.start_wait_seconds.is_finite() { self.start_wait_seconds.clamp(0.1, 2.0) } else { 0.5 }
+    }
+}
+
 impl Default for PlaybackPrefs {
     fn default() -> Self {
         Self {
             preroll_seconds: 3.0,
+            start_wait_seconds: 0.5,
+            lined_script_preroll_seconds: 0.5,
             postroll_seconds: 2.0,
             step_many_frames: 5,
             pause_encoder_queue: true,
@@ -182,6 +195,11 @@ pub struct Preferences {
     pub project_panel: crate::project_panel::ProjectPanelPrefs,
     /// Media Browser: Favorites, recent directories, file types, view, columns.
     pub media_browser: crate::media_browser::MediaBrowserPrefs,
+    /// Settings ▸ AI Integrations: the control port agents connect on while the ArtCraft Launcher's
+    /// switch lets them in, the folders they open from and save to, and what `filmcraft-cli mcp`
+    /// does while the app is closed. Only the person changes them: `prefs.set` and `prefs.reset`
+    /// refuse this section ([`crate::Session::set_agent_settings`] is the dialog's way in).
+    pub integrations: craft_control::agents::AgentSettings,
 }
 
 impl Default for Preferences {
@@ -209,6 +227,7 @@ impl Default for Preferences {
             voice_over: Default::default(),
             project_panel: Default::default(),
             media_browser: Default::default(),
+            integrations: Default::default(),
         }
     }
 }
@@ -269,6 +288,9 @@ pub struct MediaPrefs {
     pub relink_offline_media: bool,
     /// After Offline All, reopening does not ask again (Premiere: on). Off = prompt for Offline too.
     pub remember_offline_all: bool,
+    /// "Find media": which saved path of a media file a project tries first when it opens,
+    /// `relativeFirst` | `savedLocationFirst` ([`crate::doc_path::FindMedia`], #5568).
+    pub find_media: String,
 }
 
 impl Default for MediaPrefs {
@@ -295,6 +317,7 @@ impl Default for MediaPrefs {
             prores_hardware_encoding: true,
             relink_offline_media: true,
             remember_offline_all: true,
+            find_media: "relativeFirst".into(),
         }
     }
 }
@@ -407,6 +430,7 @@ impl Preferences {
         self.auto_save.clamp();
         self.audio.clamp();
         let secs = |v: f64| if v.is_finite() { v.clamp(0.0, 60.0) } else { 0.0 };
+        self.playback.start_wait_seconds = self.playback.start_wait();
         self.playback.preroll_seconds = secs(self.playback.preroll_seconds);
         self.playback.postroll_seconds = secs(self.playback.postroll_seconds);
         self.trim.large_trim_offset = self.trim.large_trim_offset.clamp(1, 1000);
@@ -713,6 +737,8 @@ pub(crate) struct Sent {
 
 struct Snapshot {
     project: Arc<Project>,
+    /// The media pool the project's stored paths resolve through ([`crate::doc_path`]).
+    media: Arc<crate::MediaPool>,
     revision: u64,
     path: Option<String>,
     /// Present when the session has a live native `.prproj` (needed if "also save current" writes `path`).
@@ -867,11 +893,12 @@ impl Persistence {
     pub(crate) fn send_dirty(
         &self,
         project: Arc<Project>,
+        media: Arc<crate::MediaPool>,
         revision: u64,
         path: Option<String>,
         premiere_native: Option<crate::premiere::NativeOpen>,
     ) {
-        self.send(Msg::Dirty(Snapshot { project, revision, path, premiere_native }));
+        self.send(Msg::Dirty(Snapshot { project, media, revision, path, premiere_native }));
     }
 
     pub(crate) fn send_clean(&self) {
@@ -1116,7 +1143,10 @@ impl Worker {
     fn write_journal(&mut self) -> Result<u64, String> {
         let Some(s) = &self.latest else { return Err("no unsaved recovery state to write".into()) };
         let t0 = Instant::now();
-        let bytes = filmcraft_format::encode(&s.project, false);
+        // Recovery installs the snapshot with `meta.project_path` as its document: stored paths
+        // are relative to the project's own file (#3067).
+        let stored = crate::doc_path::project_for_document(&s.project, s.path.as_deref(), |p| s.media.follow(p));
+        let bytes = filmcraft_format::encode(&stored, false);
         let serialize_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         let unix = unix_now();
@@ -1179,11 +1209,15 @@ impl Worker {
             }
             (None, _) => (self.data_dir.join(names::AUTO_SAVE_DIR), s.project.name.clone()),
         };
+        let unix = unix_now();
         let t0 = Instant::now();
-        let bytes = filmcraft_format::encode(&s.project, false);
+        // Stored paths are relative to the file holding them: the timestamped copy in the
+        // auto-save directory, and the project file when Auto Save also saves the project (#3067).
+        let dst = dir.join(names::auto_save_name(&name, unix, (self.local_offset)(unix)));
+        let stored = crate::doc_path::project_for_document(&s.project, dst.to_str(), |p| s.media.follow(p));
+        let bytes = filmcraft_format::encode(&stored, false);
         let serialize_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
-        let unix = unix_now();
         let r = names::write_auto_save(&dir, &name, unix, (self.local_offset)(unix), &bytes, self.prefs.max_versions as usize);
         let write_ms = t1.elapsed().as_secs_f64() * 1000.0;
         match r {
@@ -1214,21 +1248,22 @@ impl Worker {
     }
 }
 
-/// Bytes for "also save the current project": Premiere XML when a native `.prproj` is open, otherwise the FilmCraft encoding already built for the auto-save ring.
-fn current_project_bytes(s: &Snapshot, filmcraft_bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// Bytes for "also save the current project": Premiere XML when a native `.prproj` is open, otherwise FilmCraft bytes with paths stored relative to that document.
+fn current_project_bytes(s: &Snapshot, _filmcraft_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let Some(path) = s.path.as_deref() else {
-        return Ok(filmcraft_bytes.to_vec());
+        return Err("no project path to save".into());
     };
-    if !crate::premiere::is_project(path) {
-        return Ok(filmcraft_bytes.to_vec());
+    if crate::premiere::is_project(path) {
+        let Some(native) = &s.premiere_native else {
+            return Err("open Premiere project has no native sidecar; refusing to overwrite the .prproj with FilmCraft data".into());
+        };
+        let mut source = native.source.clone();
+        let mut report = filmcraft_interchange::Report::default();
+        filmcraft_interchange::premiere::sync_from_project(&mut source, &native.bindings, &s.project, &mut report).map_err(|e| e.to_string())?;
+        return filmcraft_interchange::premiere::encode(&source, native.gzip).map_err(|e| e.to_string());
     }
-    let Some(native) = &s.premiere_native else {
-        return Err("open Premiere project has no native sidecar; refusing to overwrite the .prproj with FilmCraft data".into());
-    };
-    let mut source = native.source.clone();
-    let mut report = filmcraft_interchange::Report::default();
-    filmcraft_interchange::premiere::sync_from_project(&mut source, &native.bindings, &s.project, &mut report).map_err(|e| e.to_string())?;
-    filmcraft_interchange::premiere::encode(&source, native.gzip).map_err(|e| e.to_string())
+    let stored = crate::doc_path::project_for_document(&s.project, Some(path), |x| s.media.follow(x));
+    Ok(filmcraft_format::encode(&stored, false))
 }
 
 #[cfg(test)]

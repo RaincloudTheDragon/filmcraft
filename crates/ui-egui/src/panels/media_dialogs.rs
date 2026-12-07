@@ -41,13 +41,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if app.session.offline.prompt && app.ui.link_media.is_none() {
         // Asked on open: list only the newly missing files, not the ones already made offline
         // (unless Settings ▸ Media ▸ Remember Offline All is off, then Offline is prompted too).
+        // Remembered Offline stays in the pool (not `skipped`) so Include Offline can still Relink others them.
         let s = &app.session;
         let mut draft = LinkMediaDraft::from_prefs(&s.prefs);
         draft.pool = s.offline.missing.iter().map(|i| i.0).collect();
-        if s.prefs.media.remember_offline_all {
-            draft.skipped =
-                s.offline.missing.iter().filter(|i| s.project.item(**i).and_then(|it| it.as_media()).is_some_and(|m| m.offline)).map(|i| i.0).collect();
-        }
+        draft.hide_remembered_offline = s.prefs.media.remember_offline_all;
         app.ui.link_media = Some(draft);
     }
     if app.ui.link_media.is_some() {
@@ -64,34 +62,39 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Menu / shortcut entry points without params open a dialog. Returns None for other ids.
+/// Menu / shortcut entry points open a dialog. Returns None for other ids.
+/// Empty params: File ▸ whole project / Clip ▸ current selection. Non-empty `items` are passed through.
 pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let empty = params.as_object().is_none_or(|m| m.is_empty());
-    if !empty {
-        return None;
-    }
+    let has_items = params.get("items").and_then(Value::as_array).is_some();
     let enabled = |app: &FilmcraftApp, id: &str| filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session));
     match id {
         "media.linkMedia" | "media.linkSelectedMedia" => {
-            let params = if id == "media.linkSelectedMedia" {
+            if !empty && !has_items {
+                return None;
+            }
+            let exec_params = if has_items {
+                params.clone()
+            } else if id == "media.linkSelectedMedia" {
                 json!({"items": app.session.state.project_selection.iter().map(|i| i.0).collect::<Vec<_>>()})
             } else {
                 json!({})
             };
-            let r = app.session.execute(id, params).map_err(|e| e.to_string());
-            if let Ok(v) = &r
-                && v["missing"].as_array().is_some_and(|a| a.is_empty())
-            {
+            let r = app.session.execute(id, exec_params).map_err(|e| e.to_string());
+            let Ok(v) = &r else {
+                // Disabled / failed: do not open an empty (unrestricted) pool draft.
+                return Some(r);
+            };
+            if v["missing"].as_array().is_some_and(|a| a.is_empty()) {
                 app.ui.status = tl!("All media is online.").into();
                 return Some(r);
             }
             let mut draft = LinkMediaDraft::from_prefs(&app.session.prefs);
-            if let Ok(v) = &r {
-                draft.pool = pool_from_missing(v);
-            }
+            draft.pool = pool_from_missing(v);
             app.ui.link_media = Some(draft);
             Some(r)
         }
+        _ if !empty => None,
         "media.makeOffline" => Some(enabled(app, id).map(|_| {
             app.ui.make_offline = Some(false);
             json!({"dialog": "makeOffline"})
@@ -179,7 +182,19 @@ fn preview_texture(app: &FilmcraftApp, ctx: &egui::Context, path: &str) -> Optio
 
 fn link_media(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let Some(mut d) = app.ui.link_media.clone() else { return };
-    let rows: Vec<_> = missing_list(app).into_iter().filter(|r| d.pool.is_empty() || d.pool.contains(&r.0)).filter(|r| !d.skipped.contains(&r.0)).collect();
+    if d.pending_script_mark_relink.is_some() {
+        review_script_mark_relink(app, ctx, &mut d);
+        app.ui.link_media = Some(d);
+        return;
+    }
+    let rows: Vec<_> = missing_list(app)
+        .into_iter()
+        .filter(|r| d.pool.is_empty() || d.pool.contains(&r.0))
+        .filter(|r| !d.skipped.contains(&r.0))
+        .filter(|r| {
+            !d.hide_remembered_offline || !app.session.project.item(filmcraft_project::ItemId(r.0)).and_then(|it| it.as_media()).is_some_and(|m| m.offline)
+        })
+        .collect();
     if rows.is_empty() {
         app.ui.link_media = None;
         app.session.offline.prompt = false;
@@ -692,13 +707,66 @@ fn relink_to(app: &mut FilmcraftApp, d: &mut LinkMediaDraft, item: &Value, path:
     if !folder.is_empty() {
         p["folder"] = json!(folder);
     }
-    match app.session.execute("media.relink", p) {
+    match app.session.execute("media.relink", p.clone()) {
         Ok(v) => {
-            d.message.clear();
+            set_relink_result(app, d, &v);
             d.candidates.clear();
             d.candidate = None;
-            app.ui.status = tlf!("Linked {n} clip(s)", n = v["relinked"].as_array().map_or(0, Vec::len));
+            d.pending_script_mark_relink = None;
         }
-        Err(e) => d.message = e.to_string(),
+        Err(e) => {
+            d.message = e.to_string();
+            if d.message.contains(filmcraft_engine::relink::SCRIPT_MARKS_RELINK_REVIEW) {
+                d.pending_script_mark_relink = Some(p);
+            }
+        }
+    }
+}
+
+fn set_relink_result(app: &mut FilmcraftApp, d: &mut LinkMediaDraft, result: &Value) {
+    app.ui.status = tlf!("Linked {n} clip(s)", n = result["relinked"].as_array().map_or(0, Vec::len));
+    let review_count = result["needsReview"].as_array().map_or(0, Vec::len);
+    d.message = if review_count == 0 {
+        String::new()
+    } else {
+        tlf!("{n} Script-linked clip(s) still need review. Select each remaining source to relink.", n = review_count)
+    };
+}
+
+fn review_script_mark_relink(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut LinkMediaDraft) {
+    let Some(mut params) = d.pending_script_mark_relink.clone() else { return };
+    let path = params["path"].as_str().unwrap_or_default();
+    let mut confirm = false;
+    let mut cancel = false;
+    egui::Window::new(tl!("Review Script marks")).collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.label(tl!("FilmCraft cannot confirm this is the same footage used by linked Lined Script takes."));
+        ui.label(tl!("If it is the same footage, confirm the relink to preserve their marks. Otherwise cancel and replace the takes in Lined Script."));
+        ui.label(path);
+        ui.horizontal(|ui| {
+            let no = ui.button(tl!("Cancel relink"));
+            app.auto.add("linkMedia.scriptMarks.cancel", no.rect, "Cancel relink");
+            cancel = no.clicked();
+            let yes = ui.button(tl!("Confirm Same Footage and Relink"));
+            app.auto.add("linkMedia.scriptMarks.confirm", yes.rect, "Confirm same footage and preserve Script marks");
+            confirm = yes.clicked();
+        });
+    });
+    if cancel || crate::widgets::escape_closes(ctx) {
+        d.pending_script_mark_relink = None;
+        d.message = tl!("Relink canceled; Script marks were preserved.").into();
+    } else if confirm {
+        params["confirmScriptSameFootage"] = json!(true);
+        match app.session.execute("media.relink", params) {
+            Ok(v) => {
+                d.pending_script_mark_relink = None;
+                set_relink_result(app, d, &v);
+                d.candidates.clear();
+                d.candidate = None;
+            }
+            Err(e) => {
+                d.pending_script_mark_relink = None;
+                d.message = e.to_string();
+            }
+        }
     }
 }

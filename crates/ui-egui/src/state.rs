@@ -525,6 +525,9 @@ pub struct UiState {
     /// Text panel: active tab ("Transcript" / "Captions" / "Graphics").
     #[serde(default = "captions_tab")]
     pub text_tab: String,
+    /// Script panel: selected document, lined rows, take and in-progress text edits.
+    #[serde(default)]
+    pub script: crate::panels::script::ScriptUi,
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
@@ -759,9 +762,13 @@ pub struct LinkMediaDraft {
     pub candidate: Option<usize>,
     /// Rows the user set Offline in this session of the dialog (item ids). Kept in `pool` so an exhausted selection stays distinct from an empty (unrestricted) pool.
     pub skipped: Vec<u64>,
-    /// Item ids this dialog may list and Relink others may touch. Empty = every missing/offline row (legacy / File open before pool is filled). Offline rows stay here and go in `skipped`.
+    /// Item ids this dialog may list and Relink others may touch. Empty = every missing/offline row (legacy / File open before pool is filled). User Offline clicks go in `skipped`; remembered Offline stays in the pool for Include Offline.
     pub pool: Vec<u64>,
+    /// Open-prompt with Remember Offline All: hide Offline rows from the list without putting them in `skipped`, so Include Offline can still Relink others them.
+    pub hide_remembered_offline: bool,
     pub message: String,
+    /// Original `media.relink` request awaiting explicit review of Script marks.
+    pub pending_script_mark_relink: Option<serde_json::Value>,
 }
 
 impl Default for LinkMediaDraft {
@@ -783,7 +790,9 @@ impl Default for LinkMediaDraft {
             candidate: None,
             skipped: vec![],
             pool: vec![],
+            hide_remembered_offline: false,
             message: String::new(),
+            pending_script_mark_relink: None,
         }
     }
 }
@@ -846,7 +855,17 @@ pub enum ColorDialog {
     /// `clip.interpretFootage`: the media items and the chosen colour space id ("auto" = metadata).
     Interpret { items: Vec<u64>, color_space: String },
     /// `sequence.colorSettings`.
-    Sequence { working_space: String, wide_gamut: bool, auto_tone_map: bool },
+    Sequence {
+        working_space: String,
+        wide_gamut: bool,
+        auto_tone_map: bool,
+        #[serde(default = "default_hlg_sdr")]
+        hlg_sdr: String,
+    },
+}
+
+fn default_hlg_sdr() -> String {
+    filmcraft_color::HlgSdr::Ootf.id().into()
 }
 
 /// The Audio Gain dialog (Clip ▸ Audio Gain…, G).
@@ -926,6 +945,8 @@ pub struct SequenceSettingsDraft {
     pub working_space: String,
     pub wide_gamut: bool,
     pub auto_tone_map: bool,
+    /// A [`filmcraft_color::HlgSdr`] id.
+    pub hlg_sdr: String,
 }
 
 impl Default for SequenceSettingsDraft {
@@ -950,6 +971,7 @@ impl Default for SequenceSettingsDraft {
             working_space: "rec709".into(),
             wide_gamut: false,
             auto_tone_map: true,
+            hlg_sdr: "ootf".into(),
         }
     }
 }
@@ -1054,6 +1076,7 @@ impl Default for UiState {
             tts: Default::default(),
             export: Default::default(),
             text_tab: captions_tab(),
+            script: Default::default(),
             caption_search: String::new(),
             transcript_sel: None,
             transcript_search: String::new(),

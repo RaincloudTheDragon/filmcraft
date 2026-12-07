@@ -103,13 +103,15 @@ async fn import_path(path: String, bin: u64) -> Result<Value, String> {
     Err(format!("{path}: timed out loading the file"))
 }
 
-/// Import browser files (no copies): returns `{items, errors, paths}`.
+/// Import browser files (no copies). Project imports also report their sequences and missing media.
 pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     // Capture once per batch: navigation while prewarming must not redirect pending imports.
     let bin = on_ui(|w, _| w.app.import_bin().0).await;
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let mut paths = Vec::new();
+    let mut sequences = Vec::new();
+    let mut documents = Vec::new();
     for f in files {
         let name = f.name();
         let size = f.size() as u64;
@@ -119,7 +121,12 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
             Ok(v) => {
                 items.extend(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default());
                 errors.extend(v.get("errors").and_then(Value::as_array).cloned().unwrap_or_default());
-                crate::recovery::keep_media(&path, &f);
+                if is_project_file(&name) {
+                    sequences.extend(v.get("sequences").and_then(Value::as_array).cloned().unwrap_or_default());
+                    documents.extend(v.get("documents").and_then(Value::as_array).cloned().unwrap_or_default());
+                } else {
+                    crate::recovery::keep_media(&path, &f);
+                }
             }
             Err(e) => errors.push(json!(e)),
         }
@@ -129,7 +136,12 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
         let msg = errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
         crate::post(move |w, _| w.app.status(msg));
     }
-    json!({"items": items, "errors": errors, "paths": paths})
+    let mut result = json!({"items": items, "errors": errors, "paths": paths});
+    if !documents.is_empty() {
+        result["sequences"] = json!(sequences);
+        result["documents"] = json!(documents);
+    }
+    result
 }
 
 /// Open a `.fcproj` file picked or dropped by the user.

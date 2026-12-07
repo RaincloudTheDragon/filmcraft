@@ -226,6 +226,158 @@ fn fingerprint_mismatch_is_refused_unless_forced() {
 }
 
 #[test]
+fn script_marks_follow_same_file_relink_but_block_unverified_forced_replacement() {
+    let root = tmp_dir("relink-script-marks");
+    let (path, items) = saved_project(&root);
+    let mut s = open(&path);
+    let script = s.execute("script.importText", json!({"name":"Script","text":"a line"})).unwrap()["item"].as_u64().unwrap();
+    let line = s.project.item(ItemId(script)).unwrap().as_script().unwrap().lines[0].id.0;
+    let take = s.execute("script.addTake", json!({"item":script,"source":items[0].0,"startLine":line,"endLine":line})).unwrap()["take"].as_u64().unwrap();
+    s.execute("script.addMark", json!({"item":script,"take":take,"line":line,"sourceTime":0})).unwrap();
+    s.execute("file.save", json!({"path":path})).unwrap();
+
+    let moved = root.join("Moved");
+    std::fs::rename(root.join("Media"), &moved).unwrap();
+    let mut s = open(&path);
+    let same = moved.join("a.mov").to_string_lossy().into_owned();
+    s.execute("media.relink", json!({"item":items[0].0,"path":same,"relinkOthers":false})).unwrap();
+    let script_take =
+        |session: &Session| session.project.item(ItemId(script)).unwrap().as_script().unwrap().take(filmcraft_project::ScriptTakeId(take)).unwrap().clone();
+    assert_eq!(script_take(&s).marks[0].source_time.0, 0);
+    assert_eq!(script_take(&s).source_identity, s.project.item(items[0]).unwrap().as_media().unwrap().identity);
+
+    let other = root.join("Other");
+    std::fs::create_dir_all(&other).unwrap();
+    make_movie(&other.join("a.mov"), DemoScene::Dunes, W, H, 12);
+    let replacement = other.join("a.mov").to_string_lossy().into_owned();
+    let err = s.execute("media.relink", json!({"item":items[0].0,"path":replacement,"force":true,"relinkOthers":false})).unwrap_err().to_string();
+    assert!(err.contains(crate::relink::SCRIPT_MARKS_RELINK_REVIEW), "{err}");
+    assert_eq!(script_take(&s).marks.len(), 1);
+    assert_eq!(s.project.item(items[0]).unwrap().as_media().unwrap().media, filmcraft_project::MediaRef::File { path: same });
+
+    // The command accepts a user's explicit same-footage assertion. The engine cannot infer
+    // visual equivalence from bytes; the UI requires a separate review before sending it.
+    s.execute("media.relink", json!({"item":items[0].0,"path":replacement,"force":true,"confirmScriptSameFootage":true,"relinkOthers":false})).unwrap();
+    assert_eq!(script_take(&s).marks.len(), 1);
+    assert_eq!(script_take(&s).source_identity, s.project.item(items[0]).unwrap().as_media().unwrap().identity);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn confirming_one_script_relink_does_not_confirm_automatically_found_sources() {
+    let root = tmp_dir("relink-script-review-each-source");
+    let (path, items) = saved_project(&root);
+    let mut s = open(&path);
+    let script = s.execute("script.importText", json!({"name":"Script","text":"A\nB"})).unwrap()["item"].as_u64().unwrap();
+    let lines: Vec<u64> = s.project.item(ItemId(script)).unwrap().as_script().unwrap().lines.iter().map(|line| line.id.0).collect();
+    let takes: Vec<u64> = items
+        .iter()
+        .zip(&lines)
+        .map(|(source, line)| {
+            let take = s.execute("script.addTake", json!({"item":script,"source":source.0,"startLine":line,"endLine":line})).unwrap()["take"].as_u64().unwrap();
+            s.execute("script.addMark", json!({"item":script,"take":take,"line":line,"sourceTime":0})).unwrap();
+            take
+        })
+        .collect();
+    {
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        let doc = project.item_mut(ItemId(script)).unwrap().as_script_mut().unwrap();
+        for take in &takes {
+            doc.take_mut(filmcraft_project::ScriptTakeId(*take)).unwrap().source_identity = None;
+        }
+        // An older project can have no stored identity for an automatically matched clip.
+        project.item_mut(items[1]).unwrap().as_media_mut().unwrap().identity = None;
+    }
+    s.execute("file.save", json!({"path":path})).unwrap();
+    drop(s);
+
+    let moved = root.join("Moved");
+    std::fs::rename(root.join("Media"), &moved).unwrap();
+    let mut s = open(&path);
+    let result = s
+        .execute(
+            "media.relink",
+            json!({
+                "item":items[0].0,
+                "path":moved.join("a.mov").to_string_lossy(),
+                "relinkOthers":true,
+                "confirmScriptSameFootage":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(result["relinked"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["remaining"], json!([items[1].0]));
+    assert_eq!(result["needsReview"][0]["item"], items[1].0);
+    let second = s.project.item(ItemId(script)).unwrap().as_script().unwrap().take(filmcraft_project::ScriptTakeId(takes[1])).unwrap();
+    assert_eq!(second.source_identity, None);
+    assert_eq!(second.marks.len(), 1);
+
+    s.execute(
+        "media.relink",
+        json!({
+            "item":items[1].0,
+            "path":moved.join("b.mov").to_string_lossy(),
+            "relinkOthers":false,
+            "confirmScriptSameFootage":true
+        }),
+    )
+    .unwrap();
+    let second = s.project.item(ItemId(script)).unwrap().as_script().unwrap().take(filmcraft_project::ScriptTakeId(takes[1])).unwrap();
+    assert!(second.source_identity.is_some());
+    assert_eq!(second.marks.len(), 1);
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_relink_reports_script_review_without_blocking_other_sources() {
+    for folder_search in [false, true] {
+        let root = tmp_dir("auto-relink-script-review");
+        let (path, items) = saved_project(&root);
+        let mut s = open(&path);
+        let script = s.execute("script.importText", json!({"name":"Script","text":"Line"})).unwrap()["item"].as_u64().unwrap();
+        let line = s.project.item(ItemId(script)).unwrap().as_script().unwrap().lines[0].id.0;
+        let take = s.execute("script.addTake", json!({"item":script,"source":items[0].0,"startLine":line,"endLine":line})).unwrap()["take"].as_u64().unwrap();
+        s.execute("script.addMark", json!({"item":script,"take":take,"line":line,"sourceTime":0})).unwrap();
+        let take_id = filmcraft_project::ScriptTakeId(take);
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        project.item_mut(items[0]).unwrap().as_media_mut().unwrap().identity = None;
+        project.item_mut(ItemId(script)).unwrap().as_script_mut().unwrap().take_mut(take_id).unwrap().source_identity = None;
+        s.execute("file.save", json!({"path":path})).unwrap();
+        drop(s);
+        let moved = root.join("Moved");
+        std::fs::rename(root.join("Media"), &moved).unwrap();
+        let mut s = open(&path);
+        let original = s.project.item(ItemId(script)).unwrap().as_script().unwrap().take(take_id).unwrap().clone();
+        let params = if folder_search {
+            json!({"folder":moved.to_string_lossy()})
+        } else {
+            json!({"from":root.join("Media").to_string_lossy(),"to":moved.to_string_lossy()})
+        };
+        let result = s.execute("media.autoRelink", params).unwrap();
+        assert_eq!(result["relinked"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["relinked"][0]["item"], items[1].0);
+        assert_eq!(result["needsReview"].as_array().unwrap().len(), 1);
+        assert_eq!(result["needsReview"][0]["item"], items[0].0);
+        assert_eq!(result["failed"], json!([]));
+        assert_eq!(result["remaining"], json!([items[0].0]));
+        assert_eq!(s.project.item(ItemId(script)).unwrap().as_script().unwrap().take(take_id).unwrap(), &original);
+        let path_for = |session: &Session| {
+            let filmcraft_project::MediaRef::File { path } = &session.project.item(items[1]).unwrap().as_media().unwrap().media else {
+                panic!("relinked media must remain file-based");
+            };
+            std::path::PathBuf::from(path)
+        };
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(path_for(&s), root.join("Media").join("b.mov"));
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(path_for(&s), moved.join("b.mov"));
+        drop(s);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
 fn forced_relink_takes_the_new_files_properties() {
     let root = tmp_dir("relink-forced-info");
     let (path, items) = saved_project(&root);
@@ -675,6 +827,81 @@ fn link_selected_media_clears_prompt_when_selection_is_online() {
     let r = s.execute("media.linkMedia", json!({"items": [items[0].0]})).unwrap();
     assert!(r["missing"].as_array().unwrap().is_empty(), "{r}");
     assert!(!s.offline.prompt, "must not open Link Media for the other missing item after a scoped control-channel call");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Menu enablement uses cached missing/offline state; no filesystem scan on every refresh.
+#[test]
+fn link_selected_media_enablement_does_not_rescan_files() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFs {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::Services for CountingFs {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            crate::FsServices.read_file(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            crate::FsServices.write_file(path, data)
+        }
+        fn write_file_new(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            crate::FsServices.write_file_new(path, data)
+        }
+        fn file_size(&self, path: &str) -> std::io::Result<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            crate::FsServices.file_size(path)
+        }
+        fn list_dir(&self, dir: &str) -> Option<std::io::Result<Vec<String>>> {
+            crate::FsServices.list_dir(dir)
+        }
+        fn reader(&self, path: &str) -> Option<std::io::Result<filmcraft_media::SharedReader>> {
+            crate::FsServices.reader(path)
+        }
+        fn read_range(&self, path: &str, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            crate::FsServices.read_range(path, offset, len)
+        }
+        fn list_entries(&self, dir: &str) -> Option<std::io::Result<Vec<crate::media_browser::DirEntry>>> {
+            crate::FsServices.list_entries(dir)
+        }
+        fn volumes(&self) -> Vec<crate::media_browser::Volume> {
+            crate::FsServices.volumes()
+        }
+        fn home_dir(&self) -> Option<String> {
+            crate::FsServices.home_dir()
+        }
+    }
+
+    let root = tmp_dir("link-enable-no-scan");
+    let (path, items) = saved_project(&root);
+    std::fs::rename(root.join("Media"), root.join("Moved")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::new(Arc::new(CountingFs { calls: calls.clone() }));
+    s.execute("file.open", json!({"path": path})).unwrap();
+    s.execute("project.select", json!({"items": [items[0].0]})).unwrap();
+    let before = calls.load(Ordering::Relaxed);
+    assert!(before > 0, "open scanned missing media");
+    for _ in 0..20 {
+        assert!(s.is_enabled("media.linkSelectedMedia"), "selection is missing");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), before, "Clip ▸ Link Media enablement must not call file_size");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Named `items` enable and run even when the Project selection is empty.
+#[test]
+fn link_selected_media_honors_named_items_without_selection() {
+    let root = tmp_dir("link-named-items");
+    let (path, items) = saved_project(&root);
+    std::fs::rename(root.join("Media"), root.join("Moved")).unwrap();
+    let mut s = open(&path);
+    s.execute("project.select", json!({"items": []})).unwrap();
+    assert!(s.state.project_selection.is_empty());
+    assert!(!s.is_enabled("media.linkSelectedMedia"), "empty selection disables the menu");
+    let r = s.execute("media.linkSelectedMedia", json!({"items": [items[0].0]})).unwrap();
+    assert_eq!(r["missing"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["missing"][0]["item"], json!(items[0].0));
     let _ = std::fs::remove_dir_all(&root);
 }
 
